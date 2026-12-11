@@ -6,6 +6,9 @@ const timeZone = "Asia/Jakarta";
 const providers = { garmin: syncGarmin, intervals: syncIntervals };
 const intervals = { garmin: 60 * 60000, intervals: 15 * 60000 };
 const refreshFloor = 5 * 60000;
+// A Mac upload pauses hosted refresh only while it is recent. Without this limit,
+// one Mac snapshot would stop hosted sync permanently once the Mac process stops.
+const macFreshFor = 2 * 60 * 60000;
 const tokenFormat = /^[A-Za-z0-9_-]{43}$/;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -154,12 +157,16 @@ export async function starterRequest(request, env, { publisher = false, fetchPro
       const snapshot = await open(state.get(id)?.payload, key, id);
       if (snapshot) cache.set(id, snapshot);
     }
-    const mac = [...cache.values()].some(snapshot => snapshot.refreshMode === "mac");
-    if (mac && request.method === "POST") {
+    const macFresh = id => cache.get(id)?.refreshMode === "mac" && now - (state.get(id)?.synced_at ?? 0) < macFreshFor;
+    const anyMac = [...cache.values()].some(snapshot => snapshot.refreshMode === "mac");
+    if (anyMac && request.method === "POST") {
       await env.DB.prepare("INSERT INTO starter_cache (id, attempted_at) VALUES ('sync-request',?) ON CONFLICT(id) DO UPDATE SET attempted_at=excluded.attempted_at WHERE starter_cache.attempted_at<=?")
         .bind(now, now - refreshFloor).run();
     }
-    if (!mac) await Promise.all(Object.keys(providers).map(id => refresh(id, state.get(id), env, key, request.method === "POST", now, fetchProvider)));
+    // A failed hosted refresh keeps the last snapshot and records the problem, so a stale Mac snapshot stays visible with an error.
+    await Promise.all(Object.keys(providers).filter(id => !macFresh(id))
+      .map(id => refresh(id, state.get(id), env, key, request.method === "POST", now, fetchProvider)));
+    const mac = Object.keys(providers).some(macFresh);
     state = await readState();
     for (const id of Object.keys(providers)) {
       const snapshot = await open(state.get(id)?.payload, key, id);
